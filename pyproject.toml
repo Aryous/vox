@@ -20,6 +20,7 @@ dependencies = [
   "mlx-audio",
   "kokoro>=0.8.2",
   "misaki[zh]>=0.8.2",
+  "onnxruntime",
   "soundfile",
   "numpy",
   # misaki 英文分词依赖；不预装的话首次运行会尝试自动安装，在非项目目录下会失败

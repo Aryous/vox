@@ -190,7 +190,22 @@ def remove_model(mid: str, delete_files: bool = False) -> dict:
             raise VoxError(f"模型文件不在 vox 管理的目录中，不会自动删除：{path}")
         with SYNTH_LOCK:
             engines.unload(m["id"])
-            shutil.rmtree(rp, ignore_errors=True)
+            files = m.get("files")
+            if files and rp.is_dir():
+                for rel in files:
+                    (rp / rel).unlink(missing_ok=True)
+                done_file = rp / ".vox-complete-files.json"
+                if done_file.exists():
+                    rem = sorted(set(_load(done_file, {}).get("files") or []) - set(files))
+                    if rem:
+                        _save(done_file, {**_load(done_file, {}), "files": rem})
+                    else:
+                        done_file.unlink(missing_ok=True)
+                real_files = [x for x in rp.rglob("*") if x.is_file() and not x.name.startswith(".vox-")]
+                if not real_files:
+                    shutil.rmtree(rp, ignore_errors=True)
+            else:
+                shutil.rmtree(rp, ignore_errors=True)
         return {"model": m["id"], "mine": False, "deleted": str(path)}
     with FILE_LOCK:
         _set_saved(m["provider"], [x for x in _saved(m["provider"]) if x != m["id"]])
@@ -297,7 +312,7 @@ def pull(mid: str, background=False, source="modelscope") -> dict:
     def run():
         PULLS[m["id"]] = {"state": "running", "error": None, "started": time.time()}
         try:
-            fetch.fetch(m["repo"], source)
+            fetch.fetch(m["repo"], source, files=m.get("files"))
             PULLS[m["id"]]["state"] = "done"
         except BaseException as e:
             PULLS[m["id"]].update(state="error", error=str(e))
@@ -316,9 +331,16 @@ def pull_status(mid: str) -> dict:
     m = model_or_raise(mid)
     st = PULLS.get(m["id"], {"state": "idle"})
     d = fetch.local_dir(m["repo"]) if m.get("repo") else None
-    done = sum(f.stat().st_size for f in d.rglob("*") if f.is_file()) if d and d.exists() else 0
+    wanted = set(m["files"]) if m.get("files") else None
+    if d and d.exists():
+        if wanted is not None:
+            done = sum((d / p).stat().st_size for p in wanted if (d / p).is_file())
+        else:
+            done = sum(f.stat().st_size for f in d.rglob("*") if f.is_file() and not f.name.startswith(".vox-"))
+    else:
+        done = 0
     man = _load(d / ".vox-manifest.json", []) if d else []
-    total = sum(x.get("size", 0) for x in man if x.get("type") == "file") or int((m.get("size_gb") or 0) * 1e9)
+    total = sum(x.get("size", 0) for x in man if x.get("type") == "file" and (wanted is None or x.get("path") in wanted)) or int((m.get("size_gb") or 0) * 1e9)
     return {"model": m["id"], **{k: v for k, v in st.items() if k != "started"}, "done": done, "total": total}
 
 
@@ -557,7 +579,8 @@ def normalize(req: dict, strict=True) -> dict:
         req = {**resolve_voice(v), **{k: x for k, x in req.items() if k != "voice"}}
     m = model_or_raise(req.get("model") or os.environ.get("VOX_MODEL", "local/qwen3"))
     if m["task"] != "tts":
-        raise VoxError(f"{m['id']} 是语音识别模型，不支持合成。语音识别请使用 vox transcribe 或 POST /v1/audio/transcriptions")
+        kind = "语音识别" if m["task"] == "stt" else "声纹识别"
+        raise VoxError(f"{m['id']} 是{kind}模型，不支持合成。语音识别请使用 vox transcribe，说话人声纹请使用 vox speakers")
     if strict and not str(req.get("input", "")).strip():
         raise VoxError("input 不能为空")
     out = {"model": m["id"], "input": str(req.get("input", "")).strip()}

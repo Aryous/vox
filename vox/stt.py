@@ -67,8 +67,9 @@ def _model(mid: str | None) -> dict:
         return default_model()
     m = hub.model_or_raise(mid)
     if m["task"] != "stt":
+        kind = "语音合成" if m["task"] == "tts" else "声纹识别"
         others = ", ".join(catalog.short(x) for x in stt_models()) or "无（查看可用模型：vox models --task stt --all）"
-        raise VoxError(f"{m['id']} 是语音合成模型，不支持识别。已添加的识别模型：{others}")
+        raise VoxError(f"{m['id']} 是{kind}模型，不支持语音识别。已添加的识别模型：{others}")
     return m
 
 
@@ -121,12 +122,32 @@ def estimate(m: dict, seconds: float) -> dict | None:
 
 
 # ---------- 识别 ----------
+def _speaker_opts(request: dict) -> tuple[bool, float, Path | None]:
+    want_id = _truthy(request.get("identify"))
+    exp_raw = request.get("export_speaker_vectors")
+    exp_path = Path(str(exp_raw)).expanduser() if exp_raw not in (None, "", False) else None
+    if not want_id and exp_path is None:
+        return False, 0.65, None
+    from . import speakers
+
+    raw_thr = request.get("identify_threshold")
+    try:
+        thr = float(raw_thr) if raw_thr not in (None, "") else speakers.DEFAULT_IDENTIFY_THRESHOLD
+    except (TypeError, ValueError):
+        raise VoxError(f"无效的说话人匹配阈值：{raw_thr}") from None
+    if not 0.0 < thr <= 1.0:
+        raise VoxError("identify_threshold 的取值范围须在 (0, 1] 之间")
+    speakers._sv_model()   # 转写开始前先校验本地声纹模型已就绪，避免长音频转写完才报错
+    return want_id, thr, exp_path
+
+
 def transcribe(src: Path, request: dict, source: str = "cli", filename: str | None = None, record: bool = True) -> dict:
     """识别一个音频 / 视频文件。src 是本机文件（HTTP 上传的先落到临时文件）。record=False 时不写转写记录（读音校对这类内部用途）。"""
     src = Path(src)
     if not src.exists() or not src.is_file():
         raise VoxError(f"找不到文件：{src}")
     req = normalize(request)
+    want_identify, identify_thr, export_vec_path = _speaker_opts(request)
     m = catalog.find_model(req["model"])
     cid = hashlib.sha1((_file_hash(src) + json.dumps(req, ensure_ascii=False, sort_keys=True)).encode()).hexdigest()[:16]
     out = DIR / f"{cid}.json"
@@ -135,9 +156,17 @@ def transcribe(src: Path, request: dict, source: str = "cli", filename: str | No
         if record and not rec.get("audio") and _keep_audio(src, cid):   # 旧记录没留音频：这次顺手补上
             rec["audio"] = True
             out.write_text(json.dumps(rec, ensure_ascii=False, indent=1))
-        return {**rec, "cached": True}
+        out_rec = {**rec, "cached": True}
+        if want_identify or export_vec_path is not None:
+            from . import speakers
+
+            idents = speakers.identify_audio(src, rec.get("segments"), threshold=identify_thr, export_path=export_vec_path, is_wav16k=False)
+            if want_identify:
+                out_rec["speaker_identities"] = idents
+        return out_rec
     eng = hub._engine(m)
     t = time.time()
+    idents = None
     with tempfile.TemporaryDirectory(prefix="vox-stt-") as work:
         work = Path(work)
         try:
@@ -146,10 +175,18 @@ def transcribe(src: Path, request: dict, source: str = "cli", filename: str | No
                 dur = audio.to_wav16k(src, wav)
                 with hub.SYNTH_LOCK:   # MLX 不是线程安全的：和合成共用一把锁
                     r = eng.transcribe(str(wav), req.get("language"), req.get("prompt"), req.get("hotwords"), duration=dur)
+                if want_identify or export_vec_path is not None:
+                    from . import speakers
+
+                    idents = speakers.identify_audio(wav, r.get("segments"), threshold=identify_thr, export_path=export_vec_path, is_wav16k=True)
             else:
                 dur = audio.duration(src)
                 up = audio.for_upload(src, m["compat"].get("formats"), m["compat"].get("max_mb"), work)
                 r = eng.transcribe(req, up)
+                if want_identify or export_vec_path is not None:
+                    from . import speakers
+
+                    idents = speakers.identify_audio(src, r.get("segments"), threshold=identify_thr, export_path=export_vec_path, is_wav16k=False)
         except providers.ProviderError as e:
             raise VoxError(f"{catalog.PROVIDERS[m['provider']]['name']}：{e}") from None
         except ValueError as e:
@@ -167,12 +204,14 @@ def transcribe(src: Path, request: dict, source: str = "cli", filename: str | No
     if m["provider"] != "local":
         rec["cost"] = estimate(m, rec["duration"])
     if not record:
-        return rec
+        return {**rec, **({"speaker_identities": idents} if want_identify and idents is not None else {})}
     DIR.mkdir(parents=True, exist_ok=True)
     rec["audio"] = _keep_audio(src, cid)
     tmp = out.with_suffix(".tmp")
     tmp.write_text(json.dumps(rec, ensure_ascii=False, indent=1))
     tmp.replace(out)
+    if want_identify and idents is not None:
+        return {**rec, "speaker_identities": idents}
     return rec
 
 
@@ -244,11 +283,17 @@ def _cues(rec: dict) -> list[dict]:
     return rec["segments"]
 
 
-def _line(s: dict) -> str:
-    return f"[{s['speaker']}] {s['text']}" if s.get("speaker") else s["text"]
+def _line(s: dict, identities: dict | None = None) -> str:
+    spk = s.get("speaker")
+    if not spk:
+        return s["text"]
+    info = (identities or {}).get(spk)
+    label = info["name"] if (isinstance(info, dict) and info.get("matched") and info.get("name")) else spk
+    return f"[{label}] {s['text']}"
 
 
 def render(rec: dict, fmt: str = "txt") -> str:
+    idents = rec.get("speaker_identities") if isinstance(rec.get("speaker_identities"), dict) else None
     if fmt == "json":
         return json.dumps(rec, ensure_ascii=False, indent=1)
     if fmt == "txt":
@@ -260,10 +305,10 @@ def render(rec: dict, fmt: str = "txt") -> str:
                     turns[-1]["text"] = prev + (" " if prev[-1:].isascii() and s["text"][:1].isascii() else "") + s["text"]   # 中文直接接，英文补空格
                 else:
                     turns.append({"speaker": s.get("speaker"), "text": s["text"]})
-            return "\n".join(_line(t) for t in turns) + "\n"
+            return "\n".join(_line(t, idents) for t in turns) + "\n"
         return rec.get("text", "") + "\n"
     if fmt == "srt":
-        return "\n".join(f"{i}\n{_ts(s['start'], ',')} --> {_ts(s['end'], ',')}\n{_line(s)}\n" for i, s in enumerate(_cues(rec), 1))
+        return "\n".join(f"{i}\n{_ts(s['start'], ',')} --> {_ts(s['end'], ',')}\n{_line(s, idents)}\n" for i, s in enumerate(_cues(rec), 1))
     if fmt == "vtt":
-        return "WEBVTT\n\n" + "\n".join(f"{_ts(s['start'], '.')} --> {_ts(s['end'], '.')}\n{_line(s)}\n" for s in _cues(rec))
+        return "WEBVTT\n\n" + "\n".join(f"{_ts(s['start'], '.')} --> {_ts(s['end'], '.')}\n{_line(s, idents)}\n" for s in _cues(rec))
     raise VoxError(f"不支持的格式 {fmt}。可选格式：{', '.join(FORMATS)}")

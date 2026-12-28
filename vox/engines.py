@@ -9,7 +9,9 @@
 from __future__ import annotations
 
 import contextlib
+import functools
 import json
+import os
 import re
 import sys
 import warnings
@@ -121,7 +123,8 @@ class _MlxRepo(Engine):
 
         if Path(self.model).exists():
             return self.model
-        return str(fetch.local_dir(self.model)) if fetch.is_ready(self.model) else None
+        files = self.spec.get("files")
+        return str(fetch.local_dir(self.model)) if fetch.is_ready(self.model, files) else None
 
     def is_ready(self):
         return self._src() is not None
@@ -296,7 +299,115 @@ class MlxClone(_Qwen3):
         return wav, m.sample_rate
 
 
-ENGINES = {e.name: e for e in (Qwen3, Qwen3Design, Kokoro, MlxSTT, MlxClone)}
+@functools.lru_cache(maxsize=4)
+def _kaldi_mel_banks(sample_rate: int = 16000, n_fft: int = 512, num_mels: int = 80,
+                     low_freq: float = 20.0, high_freq: float = 0.0) -> tuple[np.ndarray, np.ndarray]:
+    """Kaldi 兼容的 80 维梅尔滤波器组与 Povey 窗（16 kHz、25 ms 帧长、10 ms 帧移），用于 CAM++ 等声纹模型。"""
+    def mel(f):
+        return 1127.0 * np.log(1.0 + f / 700.0)
+
+    def inv_mel(m):
+        return 700.0 * (np.exp(m / 1127.0) - 1.0)
+
+    nyquist = 0.5 * sample_rate
+    hi = high_freq + nyquist if high_freq <= 0.0 else high_freq
+    mel_low, mel_high = mel(low_freq), mel(hi)
+    delta = (mel_high - mel_low) / (num_mels + 1.0)
+    idx = np.arange(num_mels, dtype=np.float64)[:, None]
+    left = mel_low + idx * delta
+    center = mel_low + (idx + 1.0) * delta
+    right = mel_low + (idx + 2.0) * delta
+    fft_mels = mel((sample_rate / n_fft) * np.arange(n_fft // 2, dtype=np.float64))[None, :]
+    up = (fft_mels - left) / (center - left)
+    down = (right - fft_mels) / (right - center)
+    bins = np.maximum(0.0, np.minimum(up, down))
+    bins = np.pad(bins, ((0, 0), (0, 1))).astype(np.float32)
+
+    win_size = int(round(sample_rate * 0.025))
+    n = np.arange(win_size, dtype=np.float64)
+    povey = np.power(0.5 - 0.5 * np.cos(2.0 * np.pi * n / max(win_size - 1, 1)), 0.85).astype(np.float32)
+    return bins, povey
+
+
+def kaldi_fbank_80(wav_16k: np.ndarray, sample_rate: int = 16000, cmn: bool = True) -> np.ndarray:
+    """16 kHz 单声道波形（float32）→ Kaldi 80 维 log-Fbank 特征（帧数 × 80），默认做句级均值归一化（CMN）。"""
+    x = np.asarray(wav_16k, dtype=np.float32).reshape(-1)
+    win_size, win_shift, n_fft = int(round(sample_rate * 0.025)), int(round(sample_rate * 0.010)), 512
+    if x.shape[0] < win_size:
+        return np.zeros((0, 80), dtype=np.float32)
+    frames = np.lib.stride_tricks.sliding_window_view(x, win_size)[::win_shift].astype(np.float32, copy=True)
+    frames -= frames.mean(axis=1, keepdims=True)
+    frames[:, 1:] = frames[:, 1:] - np.float32(0.97) * frames[:, :-1]
+    mel_banks, povey = _kaldi_mel_banks(sample_rate, n_fft, 80)
+    frames *= povey
+    power = np.abs(np.fft.rfft(frames, n=n_fft, axis=1)) ** 2
+    feats = np.log(np.maximum(power @ mel_banks.T, np.float32(1.1920929e-7)))
+    if cmn and feats.shape[0] > 0:
+        feats -= feats.mean(axis=0, keepdims=True)
+    return feats.astype(np.float32, copy=False)
+
+
+class OnnxSV(_MlxRepo):
+    """本地 ONNX 说话人声纹提取引擎（3D-Speaker CAM++ 等）：输入 16 kHz 单声道浮点波形，输出 L2 归一化的固定维声纹向量。"""
+    name = "onnx-sv"
+    model = "csukuangfj/speaker-embedding-models"
+    params = ()
+
+    def __init__(self, repo=None):
+        super().__init__(repo)
+        self._in_name: str | None = None
+        self._out_name: str | None = None
+
+    def voices(self):
+        return []
+
+    def _onnx_path(self) -> Path:
+        p = Path(self.model)
+        if p.is_file():
+            return p
+        base = self.local_path()
+        files = self.spec.get("files") or []
+        if files:
+            return base / files[0]
+        found = sorted(base.glob("*.onnx"))
+        if not found:
+            raise SystemExit(f"声纹模型目录中未找到 .onnx 文件：{base}")
+        return found[0]
+
+    def _load(self):
+        if not self._m:
+            if not self.is_ready():
+                short = self.spec.get("alias") or self.spec.get("id") or self.model
+                raise SystemExit(f"声纹模型尚未下载。下载命令：vox models add {short}")
+            try:
+                import onnxruntime as ort
+            except ImportError:
+                raise SystemExit("缺少声纹推理依赖 onnxruntime。安装方式：uv pip install onnxruntime")
+            onnx_file = self._onnx_path()
+            opts = ort.SessionOptions()
+            opts.intra_op_num_threads = min(4, os.cpu_count() or 2)
+            opts.inter_op_num_threads = 1
+            opts.log_severity_level = 3
+            self._m = ort.InferenceSession(str(onnx_file), sess_options=opts, providers=["CPUExecutionProvider"])
+            self._in_name = self._m.get_inputs()[0].name
+            self._out_name = self._m.get_outputs()[0].name
+        return self._m
+
+    def embed(self, wav_16k: np.ndarray) -> np.ndarray:
+        """从 16 kHz 单声道音频数组提取 L2 归一化声纹向量（1D float32）。"""
+        feats = kaldi_fbank_80(wav_16k, sample_rate=16000, cmn=True)
+        if feats.shape[0] < 10:
+            raise ValueError("有效音频帧过短，无法提取声纹向量")
+        sess = self._load()
+        raw = sess.run([self._out_name], {self._in_name: feats[np.newaxis, :, :]})[0]
+        vec = np.asarray(raw, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        if not np.all(np.isfinite(vec)) or norm <= 1e-12:
+            raise ValueError("声纹模型输出了无效的特征向量")
+        return (vec / norm).astype(np.float32, copy=False)
+
+
+ENGINES = {e.name: e for e in (Qwen3, Qwen3Design, Kokoro, MlxSTT, MlxClone, OnnxSV)}
 _live: dict[str, Engine] = {}   # 模型 ID → 引擎实例
 
 

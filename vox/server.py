@@ -21,7 +21,7 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
-from . import audio, catalog, clones, hub, paths, stt
+from . import audio, catalog, clones, hub, paths, speakers, stt
 
 WEB = Path(__file__).parent / "web"
 MAX_UPLOAD = 1 << 30   # 上传的音频 / 视频最大 1 GB（整个读进内存；更长的录音先切段或压缩）
@@ -50,7 +50,8 @@ response_format：json（默认）/ text / srt / vtt / verbose_json（分句与�
 不填 model 用默认识别模型。识别模型见 GET /api/models?task=stt。
 
 ## 原生 API（JSON）
-POST /api/transcribe             multipart：file + model / language / prompt / hotwords（逗号分隔）/ words / diarize / cache；返回完整转写记录
+POST /api/transcribe             multipart：file + model / language / prompt / hotwords（逗号分隔）/ words / diarize / identify / identify_threshold / cache；返回完整转写记录
+GET  /api/speakers               已注册说话人声纹列表（仅含不可逆向量元数据，不留原声）；GET /api/speakers/<name> 详情；POST /api/speakers/delete {{"name"}}
 GET  /api/transcripts?limit=     转写记录；GET /api/transcripts/<id>?format=txt|srt|vtt|json 全文或导出；GET /api/transcripts/<id>/audio 原音频（压缩副本）；POST /api/transcripts/delete {{"id"}}
 GET  /api/models                 模型与状态（not_downloaded / downloading / ready / loaded / needs_key），mine 表示在已添加的模型里
 POST /api/models/add {{"model"}} 或 {{"provider","remote"}}   添加模型（本地 = 开始下载）；GET /api/models/pull?model= 查下载进度
@@ -185,6 +186,7 @@ class Handler(SimpleHTTPRequestHandler):
             "/api/history": lambda: hub.history(int(q["limit"]) if q.get("limit") else None, {"1": True, "0": False}.get(q.get("star", ""))),
             "/api/presets": hub.presets,
             "/api/clones": lambda: [{**c, "sample": f"/clones/{c['id']}/sample.wav"} for c in clones.records()],
+            "/api/speakers": speakers.list_speakers,
             "/api/settings": hub.settings,
             "/api/catalog": lambda: {"instructions": catalog.INSTRUCTION_EXAMPLES, "design": catalog.DESIGN_EXAMPLES},
             "/api/providers": hub.provider_list,
@@ -198,6 +200,9 @@ class Handler(SimpleHTTPRequestHandler):
         m = re.fullmatch(r"/api/transcripts/([0-9a-f]{16})", p)
         if m:
             return self._run(lambda: self._transcript(m[1], q.get("format", "json"), bool(q.get("download"))))
+        m = re.fullmatch(r"/api/speakers/([\w\u4e00-\u9fff-]{1,64})", unquote(p))
+        if m:
+            return self._run(lambda: speakers.show_speaker(m[1]))
         m = re.fullmatch(r"/clones/([\w\u4e00-\u9fff-]{1,64})/sample\.wav", unquote(p))
         if m:
             f = clones.DIR / m[1] / "sample.wav"
@@ -226,7 +231,7 @@ class Handler(SimpleHTTPRequestHandler):
             return self._run(self._clone_consent)
         if p == "/api/transcribe":
             return self._run(lambda: self._upload(lambda f, fn, form: stt.transcribe(f, {
-                **{k: form.get(k) for k in ("model", "language", "prompt", "hotwords", "words", "diarize")},
+                **{k: form.get(k) for k in ("model", "language", "prompt", "hotwords", "words", "diarize", "identify", "identify_threshold")},
                 **({"cache": False} if str(form.get("cache")).lower() in ("false", "0") else {})}, source=form.get("source") or "webui", filename=fn)))
         routes = {
             "/api/speech": lambda b: self._speech_json(b),
@@ -253,6 +258,8 @@ class Handler(SimpleHTTPRequestHandler):
             "/api/providers/remove": lambda b: hub.provider_remove(b.get("id", "")),
             "/api/providers/test": lambda b: hub.provider_test(b.get("config"), b.get("id"), b.get("key")),
             "/api/transcripts/delete": lambda b: stt.delete(b.get("id", "")),
+            "/api/speakers/delete": lambda b: speakers.remove_speaker(b.get("name") or b.get("id") or ""),
+            "/api/speakers/rollback": lambda b: speakers.rollback_speaker(b.get("name") or b.get("id") or "", b.get("sample_id")),
         }
         if p not in routes:
             return self.send_error(404)

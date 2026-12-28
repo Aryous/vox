@@ -54,11 +54,12 @@ DISCOVERED = paths.DISCOVERED           # 在线列表缓存
 PREFS = paths.MY_MODELS                 # 用户的模型清单：已添加的模型、手动添加
 
 GEN = ("temperature", "top_p", "top_k", "repetition_penalty")
-TASKS = ("tts", "stt")
+TASKS = ("tts", "stt", "sv")
 CONNECTION = ("base", "base_env", "auth")   # 两类任务共用的连接配置
 BASE_CAPS = {"voices": True, "instructions": False, "design": False, "seed": False, "native_speed": True}
 # 识别模型的能力：segments 分句时间戳（能做字幕）/ words 逐词时间戳 / diarize 区分说话人 / detect 自动识别语种 / prompt 上下文提示 / hotwords 热词
 STT_CAPS = {"segments": False, "words": False, "diarize": False, "detect": True, "prompt": False, "hotwords": False}
+SV_CAPS = {"embed": True}
 TEMPLATE_DROP = ("id", "alias", "name", "recommended", "tags", "price", "homepage", "about", "repo_env", "instr_examples", "source", "inferred")
 
 REG: dict = {}
@@ -130,7 +131,8 @@ def materialize(entry: dict, source: str, templates: dict | None = None) -> dict
         caps = dict(tpl["caps"])
     else:
         base = copy.deepcopy(p.get("model_defaults", {}))
-        caps = {**(STT_CAPS if task == "stt" else BASE_CAPS), **base.pop("caps", {})}
+        default_caps = STT_CAPS if task == "stt" else SV_CAPS if task == "sv" else BASE_CAPS
+        caps = {**default_caps, **base.pop("caps", {})}
     m = {**base, **{k: v for k, v in copy.deepcopy(entry).items() if k != "template"}, "task": task}
     m["caps"] = {**caps, **entry.get("caps", {})}
     m.setdefault("languages", ["多语言"])
@@ -152,6 +154,10 @@ def materialize(entry: dict, source: str, templates: dict | None = None) -> dict
         m["voices"], m["default_voice"] = [], None
         m["caps"]["voices"] = False
         m.setdefault("params", ["language"] + [k for k in ("prompt", "hotwords") if m["caps"].get(k)])
+    elif task == "sv":   # 声纹模型输出固定维度向量，没有音色和生成参数
+        m["voices"], m["default_voice"] = [], None
+        m["caps"]["voices"] = False
+        m.setdefault("params", [])
     else:
         m["voices"] = voice_list(m.get("voices"))
         if m["voices"] != "engine":
@@ -216,7 +222,9 @@ def rebuild():
     out, seen = [], set()
 
     def key(m):
-        return (m["provider"], m.get("repo") or m.get("remote") or m["id"]) if m["provider"] == "local" else (m["provider"], m["remote"])
+        if m["provider"] == "local":
+            return (m["provider"], m.get("repo") or m.get("remote") or m["id"], tuple(m.get("files") or ()))
+        return (m["provider"], m["remote"])
 
     def add(m):
         if m and m["id"] not in seen and key(m) not in seen:
@@ -227,6 +235,8 @@ def rebuild():
         add(materialize({**e, "task": "tts"}, "registry"))
     for e in REG.get("stt_models", []):
         add(materialize({**e, "task": "stt"}, "registry"))
+    for e in REG.get("sv_models", []):
+        add(materialize({**e, "task": "sv"}, "registry"))
     templates = {m["id"]: m for m in out}
     for pid in PROVIDERS:   # 模板默认用同家同任务的第一个注册表模型：{pid}:*（合成）、{pid}:stt:*（识别）
         for task in TASKS:

@@ -91,7 +91,8 @@ function pIcon(pid, size = 16) {
 }
 const usable = m => m && ['ready', 'loaded'].includes(m.status);
 const mine = () => S.models.filter(m => m.mine);
-const isTTS = m => m.task !== 'stt';
+const isTTS = m => !m.task || m.task === 'tts';
+const isSTT = m => m.task === 'stt';
 const mineTTS = () => mine().filter(isTTS);
 // 音色 ID 的显示名只取预置音色：「预设」也挂在同一个 model + voice 上，但名字里带着语气等附加信息
 const voiceName = (model, voice) => typeof voice === 'string' && voice.startsWith('clone:') ? S.clones.find(c => 'clone:' + c.id === voice)?.name || voice
@@ -123,6 +124,7 @@ function modelGroups(ms, opt = {}) {
 
 // 模型能力：只列支持的；模型页和转写共用一种写法
 const CAP_T = m => isTTS(m) ? [['voices', '预置音色'], ['clone', '声音克隆'], ['instructions', m.instr_enum ? '情绪枚举' : '情绪指令'], ['design', '声音设计'], ['seed', '可复现']]
+  : m.task === 'sv' ? [['embed', '说话人声纹']]
   : [['segments', '分句时间戳'], ['words', '逐词时间戳'], ['diarize', '区分说话人'], ['hotwords', '热词'], ['prompt', '上下文提示']];
 const capsHtml = m => { const t = CAP_T(m).filter(([k]) => m.caps[k]); return t.length ? `<div class="caps">${t.map(([, x]) => `<span>${ic('check', 12)}${x}</span>`).join('')}</div>` : ''; };
 
@@ -1255,7 +1257,8 @@ function modelRow(m) {
   const params = m.params_b ? (m.params_b >= 1 ? `${m.params_b}B` : `${Math.round(m.params_b * 1000)}M`) : '';
   const facts = cloud ? [priceText(m) || (m.inferred ? '价格见官网' : ''), m.voice_count ? `${m.voice_count} 个音色` : '']
     : [[params, m.quant].filter(Boolean).join(' · '), m.size_gb ? `${m.size_gb} GB` : '', m.voice_count ? `${m.voice_count} 个音色` : '', m.downloads ? `${fmtN(m.downloads)} 次下载` : ''];
-  const tags = [isTTS(m) ? '' : tagHtml(['语音识别', 'mute']), ...(m.tags || []).map(t => tagHtml([t, 'mute'])), m.inferred ? '<span class="t t-warn" title="vox 注册表里没有这个模型：请求格式与能力按同一家已核对的模型推断">能力推断</span>' : '', m.source === 'custom' && cloud ? tagHtml(['手动添加', 'mute']) : ''].join('');
+  const taskTag = isTTS(m) ? '' : m.task === 'sv' ? tagHtml(['说话人声纹', 'mute']) : tagHtml(['语音识别', 'mute']);
+  const tags = [taskTag, ...(m.tags || []).map(t => tagHtml([t, 'mute'])), m.inferred ? '<span class="t t-warn" title="vox 注册表里没有这个模型：请求格式与能力按同一家已核对的模型推断">能力推断</span>' : '', m.source === 'custom' && cloud ? tagHtml(['手动添加', 'mute']) : ''].join('');
   return `<div class="mrow ${m.mine ? 'is-mine' : ''}" style="--m:${hue(m.id)}">
     <div class="mr-main">
       <div class="mr-t"><b>${mTitle(m)}</b>${statusPill(m)}${mTags(m, { status: false }).map(tagHtml).join('')}${tags}</div>
@@ -1269,7 +1272,8 @@ function rowActions(m) {
   const cloud = m.provider !== 'local', id = esc(m.id), p = PV(m.provider);
   if (m.status === 'downloading') return `<div class="dl"><span class="note" data-prog="${id}">下载中…</span><div class="bar"><i data-bar="${id}"></i></div></div>`;
   if (m.mine) {
-    const tryBtn = isTTS(m) ? `<a class="btn sm" href="#/playground" data-trym="${id}">试音${ic('arrow', 13)}</a>` : `<a class="btn sm" href="#/transcribe" data-tryt="${id}">转写${ic('arrow', 13)}</a>`;
+    const tryBtn = isTTS(m) ? `<a class="btn sm" href="#/playground" data-trym="${id}">试音${ic('arrow', 13)}</a>`
+      : isSTT(m) ? `<a class="btn sm" href="#/transcribe" data-tryt="${id}">转写${ic('arrow', 13)}</a>` : '';
     if (cloud) return `<button class="btn ghost sm" type="button" data-rm="${id}" title="从已添加的模型中移除，不影响账号">移除</button>${tryBtn}`;
     return `${m.status === 'loaded' ? `<button class="btn ghost sm" type="button" data-unload="${id}" title="从内存卸载以释放内存，下次使用时自动加载">卸载</button>` : `<button class="btn ghost sm" type="button" data-load="${id}" title="预先载入内存，首次生成无需等待">预加载</button>`}
       <button class="btn ghost sm danger" type="button" data-rm="${id}" data-size="${m.size_gb || ''}" title="删除模型文件">删除</button>${tryBtn}`;
@@ -1377,10 +1381,10 @@ const TX_LANGS = [['', '自动识别'], ['zh', '中文'], ['en', '英语'], ['yu
 S.tx = { model: store.get('txModel', null), language: store.get('txLang', ''), hotwords: '', prompt: '', words: false, diarize: false,
   file: null, url: null, dur: null, busy: null, err: null, list: null, sel: null, cache: {}, q: '', find: '', follow: store.get('txFollow', true) };
 const clock = s => { s = Math.max(0, s || 0); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = Math.floor(s % 60); return `${h ? h + ':' + String(m).padStart(2, '0') : m}:${String(x).padStart(2, '0')}`; };
-const mineSTT = () => mine().filter(m => !isTTS(m));
+const mineSTT = () => mine().filter(isSTT);
 function txModel() {
   const ms = mineSTT(), m = M(S.tx.model);
-  return m && !isTTS(m) && m.mine ? m : ms.find(usable) || ms[0] || null;
+  return m && isSTT(m) && m.mine ? m : ms.find(usable) || ms[0] || null;
 }
 
 function pageTranscribe(main) {
@@ -1422,10 +1426,10 @@ function pageTranscribe(main) {
   renderTxOpts(main); renderTxList(main); renderReader(main); loadTxList(main);
 }
 function txEmpty() {
-  const dl = S.models.find(x => !isTTS(x) && x.status === 'downloading');
+  const dl = S.models.find(x => isSTT(x) && x.status === 'downloading');
   if (dl) return `<div class="empty tx-dl"><b>正在下载 ${esc(mName(dl))}</b><span data-txprog>准备中…</span>
     <div class="bar"><i data-txbar></i></div><span class="note">下载完成后页面将自动刷新。</span></div>`;
-  const local = S.models.find(x => !isTTS(x) && x.provider === 'local'), cloud = S.models.filter(x => !isTTS(x) && x.provider !== 'local');
+  const local = S.models.find(x => isSTT(x) && x.provider === 'local'), cloud = S.models.filter(x => isSTT(x) && x.provider !== 'local');
   return `<div class="empty"><b>暂无可用的识别模型</b>下载本地模型后可离线识别，也可连接支持识别的云端 Provider：${[...new Set(cloud.map(x => esc(pvName(x.provider))))].join('、')}。
     <div class="empty-a">${local ? `<button class="btn primary" type="button" data-txadd="${esc(local.id)}">${ic('download', 14)}下载 ${esc(mName(local))} · ${local.size_gb} GB</button>` : ''}
     <a class="btn" href="#/models/mine">前往模型页</a></div></div>`;
@@ -1436,13 +1440,13 @@ function bindTxEmpty(main) {
     try { await api('/api/models/add', { model: b.dataset.txadd }); await refreshModels(); pageTranscribe(main); }   // 先刷新状态，页面才知道它在下载
     catch (e) { toast(e.message, 5000); b.disabled = false; }
   });
-  if (S.models.some(x => !isTTS(x) && x.status === 'downloading')) pollTxPull(main);
+  if (S.models.some(x => isSTT(x) && x.status === 'downloading')) pollTxPull(main);
 }
 // 转写页里直接显示下载进度（和模型页用同一个接口），下载完自动变成可用
 function pollTxPull(main) {
   clearTimeout(S._txPoll);
   S._txPoll = setTimeout(async () => {
-    const dl = S.models.find(x => !isTTS(x) && x.status === 'downloading'); if (!dl || S.route !== 'transcribe') return;
+    const dl = S.models.find(x => isSTT(x) && x.status === 'downloading'); if (!dl || S.route !== 'transcribe') return;
     const st = await api('/api/models/pull?model=' + encodeURIComponent(dl.id)).catch(() => null);
     if (st) {
       const bar = $('[data-txbar]', main), lab = $('[data-txprog]', main), pct = st.total ? Math.min(1, st.done / st.total) : 0;
