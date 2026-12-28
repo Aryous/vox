@@ -3396,5 +3396,38 @@
     "免费"
    ]
   }
+ ],
+ "sv_models": [
+  {
+   "id": "local/campplus",
+   "alias": "campplus",
+   "provider": "local",
+   "engine": "onnx-sv",
+   "name": "3D-Speaker CAM++ 中英声纹",
+   "family": "3D-Speaker",
+   "params_b": 0.007,
+   "quant": "ONNX fp32",
+   "size_gb": 0.03,
+   "dim": 192,
+   "license": "Apache-2.0",
+   "repo": "csukuangfj/speaker-embedding-models",
+   "files": [
+    "3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx"
+   ],
+   "homepage": "https://github.com/modelscope/3D-Speaker",
+   "languages": [
+    "中文",
+    "英语"
+   ],
+   "caps": {
+    "embed": true
+   },
+   "about": "3D-Speaker 开源的 CAM++ 中英说话人声纹模型（16 kHz 输入，输出 192 维特征向量，约 28 MB），用于本地声纹注册与转写说话人匹配。",
+   "recommended": true,
+   "repo_env": "VOX_SV_MODEL",
+   "tags": [
+    "开源首选"
+   ]
+  }
  ]
 }

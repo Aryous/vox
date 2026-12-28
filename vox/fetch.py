@@ -26,11 +26,27 @@ def local_dir(repo: str) -> Path:
     return ROOT / repo
 
 
-def is_ready(repo: str) -> bool:
-    return (local_dir(repo) / ".vox-complete").exists()
+def _done_files(dest: Path) -> set[str]:
+    f = dest / ".vox-complete-files.json"
+    if not f.exists():
+        return set()
+    try:
+        return set(json.loads(f.read_text()).get("files") or [])
+    except Exception:
+        return set()
 
 
-def _manifest(repo: str):
+def is_ready(repo: str, files: list[str] | None = None) -> bool:
+    dest = local_dir(repo)
+    if (dest / ".vox-complete").exists():
+        return not files or all((dest / p).is_file() for p in files)
+    if files:
+        done = _done_files(dest)
+        return all(p in done and (dest / p).is_file() for p in files)
+    return False
+
+
+def _manifest(repo: str, files: list[str] | None = None):
     cache = local_dir(repo) / ".vox-manifest.json"
     if cache.exists():
         items = json.loads(cache.read_text())
@@ -48,9 +64,15 @@ def _manifest(repo: str):
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache.write_text(json.dumps(items))
     skip = {".gitattributes", "README.md"}
+    wanted = set(files) if files else None
     # 校验值：LFS 大文件用 sha256，普通小文件用 git blob sha1（HuggingFace API 的 oid）
-    return [(x["path"], x["size"], ("sha256", x["lfs"]["oid"]) if x.get("lfs") else ("git", x["oid"]))
-            for x in items if x["type"] == "file" and x["path"] not in skip]
+    entries = [(x["path"], x["size"], ("sha256", x["lfs"]["oid"]) if x.get("lfs") else ("git", x["oid"]))
+               for x in items if x["type"] == "file" and (x["path"] in wanted if wanted is not None else x["path"] not in skip)]
+    if wanted is not None:
+        missing = sorted(wanted - {p for p, _, _ in entries})
+        if missing:
+            raise SystemExit(f"仓库 {repo} 中缺少文件：{', '.join(missing)}")
+    return entries
 
 
 def _digest(p: Path, kind: str) -> str:
@@ -61,16 +83,16 @@ def _digest(p: Path, kind: str) -> str:
     return h.hexdigest()
 
 
-def fetch(repo: str, source: str = "modelscope") -> Path:
+def fetch(repo: str, source: str = "modelscope", files: list[str] | None = None) -> Path:
     dest = local_dir(repo)
-    if is_ready(repo):
+    if is_ready(repo, files):
         print(f"✓ 已存在 {dest}", file=sys.stderr)
         return dest
     paths.ensure_models_dir()
-    files = _manifest(repo)
-    total = sum(s for _, s, _ in files)
-    print(f"{repo}：{len(files)} 个文件，{total / 1e9:.2f} GB，来源 {source}（哈希以 HuggingFace 为准）", file=sys.stderr)
-    for path, size, oid in files:
+    entries = _manifest(repo, files)
+    total = sum(s for _, s, _ in entries)
+    print(f"{repo}：{len(entries)} 个文件，{total / 1e9:.2f} GB，来源 {source}（哈希以 HuggingFace 为准）", file=sys.stderr)
+    for path, size, oid in entries:
         out = dest / path
         out.parent.mkdir(parents=True, exist_ok=True)
         if out.exists() and out.stat().st_size == size and _digest(out, oid[0]) == oid[1]:
@@ -90,6 +112,10 @@ def fetch(repo: str, source: str = "modelscope") -> Path:
         if out.stat().st_size != size or _digest(out, oid[0]) != oid[1]:
             out.unlink()
             raise SystemExit(f"✗ 校验失败：{path}。文件已删除，重新运行 vox pull 将重新下载")
-    (dest / ".vox-complete").write_text(json.dumps({"repo": repo, "source": source}))
+    if files:
+        done = sorted(_done_files(dest) | set(files))
+        (dest / ".vox-complete-files.json").write_text(json.dumps({"repo": repo, "source": source, "files": done}))
+    else:
+        (dest / ".vox-complete").write_text(json.dumps({"repo": repo, "source": source}))
     print(f"✓ 校验通过，模型在 {dest}", file=sys.stderr)
     return dest

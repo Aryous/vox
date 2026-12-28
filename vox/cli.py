@@ -10,7 +10,8 @@
   vox say "你好" -m qwen3 -v serena -i "轻快友好" -o hi.mp3 --play
   vox history --star              历史（与 WebUI 共享）
   vox batch script.json -o vo/    多角色脚本批量合成
-  vox transcribe 会议.m4a          语音识别（音频 / 视频）；-m qwen3-asr 选模型，-o 会议.srt 按扩展名导出字幕
+  vox transcribe 会议.m4a          语音识别（音频 / 视频）；-m qwen3-asr 选模型，--diarize --identify 匹配本地声纹
+  vox speakers                    本地说话人声纹（仅存不可逆向量）：list / show / add / enroll / rollback / rm
   vox transcripts                 转写记录；vox transcripts show <id> -f srt 导出
   vox keys set MINIMAX_API_KEY    配置云端 Provider 的 Key（输入不回显）
   vox providers add my-kokoro --base-url http://127.0.0.1:8880/v1 --no-key
@@ -25,6 +26,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -151,16 +153,18 @@ def _call(fn, *args, **kw):
 
 
 CAP_LABEL = {"tts": {"voices": "音色", "clone": "克隆", "instructions": "指令", "design": "设计", "seed": "种子"},
-             "stt": {"segments": "分句", "words": "逐词", "diarize": "说话人", "hotwords": "热词", "prompt": "提示"}}
+             "stt": {"segments": "分句", "words": "逐词", "diarize": "说话人", "hotwords": "热词", "prompt": "提示"},
+             "sv": {"embed": "声纹"}}
 
 
 def _print_models(ms):
     both = len({m.get("task", "tts") for m in ms}) > 1
+    kind_map = {"tts": "合成 ", "stt": "识别 ", "sv": "声纹 "}
     for m in ms:
         task = m.get("task", "tts")
-        caps = "、".join(t for k, t in CAP_LABEL[task].items() if m["caps"].get(k))
+        caps = "、".join(t for k, t in CAP_LABEL.get(task, {}).items() if m["caps"].get(k))
         mark = "●" if m["mine"] else "○"
-        kind = ("识别 " if task == "stt" else "合成 ") if both else ""
+        kind = kind_map.get(task, "") if both else ""
         print(f"{mark} {kind}{m['id']:<44} {STATUS_LABEL.get(m['status'], m['status']):<5} {m['name']}  [{caps}]")
 
 
@@ -248,19 +252,31 @@ def cmd_transcribe(a):
     many = len(files) > 1
     if many and a.output and not Path(a.output).is_dir():
         raise SystemExit("✗ 处理多个文件时，-o 须指定一个目录")
+    if many and a.export_speaker_vectors and not Path(a.export_speaker_vectors).expanduser().is_dir():
+        raise SystemExit("✗ 处理多个文件时，--export-speaker-vectors 须指定一个已存在的目录")
     req = {"model": a.model, "language": a.language, "prompt": a.prompt, "hotwords": a.hotwords, "words": a.words, "diarize": a.diarize}
     results = []
     for f in files:
         if not f.is_file():
             raise SystemExit(f"✗ 找不到文件：{f}")
         t = time.time()
-        rec = None if a.local else _server_upload("/api/transcribe", f, {**req, "source": "cli", **({"cache": "false"} if a.no_cache else {})})
-        rec = rec or _call(stt.transcribe, f, {**req, **({"cache": False} if a.no_cache else {})}, source="cli")
+        vec_dest = None
+        if a.export_speaker_vectors:
+            vp = Path(a.export_speaker_vectors).expanduser()
+            vec_dest = (vp / f"{f.stem}.speakers.json") if (many or vp.is_dir()) else vp
+        spk_req = {
+            **({"identify": True} if a.identify else {}),
+            **({"identify_threshold": a.identify_threshold} if a.identify_threshold is not None else {}),
+            **({"export_speaker_vectors": str(vec_dest)} if vec_dest is not None else {}),
+        }
+        use_local = a.local or bool(spk_req)
+        rec = None if use_local else _server_upload("/api/transcribe", f, {**req, "source": "cli", **({"cache": "false"} if a.no_cache else {})})
+        rec = rec or _call(stt.transcribe, f, {**req, **spk_req, **({"cache": False} if a.no_cache else {})}, source="cli")
         text = _call(stt.render, rec, fmt)
         dest = (Path(a.output) / f"{f.stem}.{fmt}") if a.output and Path(a.output).is_dir() else Path(a.output) if a.output else None
         if dest:
             dest.write_text(text)
-        results.append({**rec, **({"output": str(dest)} if dest else {})})
+        results.append({**rec, **({"output": str(dest)} if dest else {}), **({"speaker_vectors_file": str(vec_dest)} if vec_dest else {})})
         if not a.json:
             _log(f"✓ {f.name}：{rec['duration']:.1f}s 音频，{rec['request']['model']}，用时 {time.time() - t:.1f}s{'（缓存）' if rec.get('cached') else ''}"
                  + (f"，{rec['cost']['text']}" if rec.get("cost") else "") + (f" → {dest}" if dest else ""))
@@ -282,6 +298,89 @@ def cmd_transcripts(a):
     rs = _server(f"/api/transcripts?limit={a.limit}") or stt.records(a.limit)
     _out(a, rs, lambda: [print(f"{r['id']}  {_pad(r['request']['model'], 32)} {r['duration'] or 0:7.1f}s  {_pad(r['file'][:20], 22)}  {r['preview'][:40]}") for r in rs]
          if rs else print("暂无转写记录。开始转写：vox transcribe <音频文件>"))
+
+
+def _split_audio_and_segments(rest: list[str], initial_segments: list[str] | None) -> tuple[Path | None, list[str]]:
+    segs = list(initial_segments or [])
+    audio_candidates: list[str] = []
+    seg_re = re.compile(r"^\d+(?:\.\d+)?:\d+(?:\.\d+)?(?:,\d+(?:\.\d+)?:\d+(?:\.\d+)?)*$")
+    for tok in rest or []:
+        p = Path(tok).expanduser()
+        if segs and seg_re.fullmatch(tok) and not p.exists():
+            segs.append(tok)
+        else:
+            audio_candidates.append(tok)
+    if len(audio_candidates) > 1:
+        raise ValueError(f"多余的参数：{', '.join(audio_candidates[1:])}（多个时间片段请写成 --segment s1:e1 --segment s2:e2）")
+    return (Path(audio_candidates[0]).expanduser() if audio_candidates else None), segs
+
+
+def cmd_speakers(a):
+    from . import speakers
+
+    act = a.action or "list"
+    try:
+        if act == "list":
+            rs = speakers.list_speakers()
+            return _out(
+                a,
+                rs,
+                lambda: [print(f"{_pad(r['name'], 16)} {_pad(r['id'], 18)} {r['sample_count']:2d} 条样本  {r['total_duration_sec']:6.1f}s  {r['model']}") for r in rs]
+                if rs else print("暂无已注册说话人。创建：vox speakers add <名称> <音频文件>"),
+            )
+        if not a.name:
+            usage = {
+                "show": "vox speakers show <名称>",
+                "add": "vox speakers add <名称> <音频文件> [--segment start:end ...]",
+                "enroll": "vox speakers enroll <名称> (<音频文件> | --from-vector <向量文件.json>) [--force]",
+                "rollback": "vox speakers rollback <名称> [--sample-id <样本ID>]",
+                "rm": "vox speakers rm <名称>",
+            }[act]
+            raise speakers.SpeakerError("missing_argument", f"缺少说话人名称。用法：{usage}")
+
+        if act == "show":
+            rec = speakers.show_speaker(a.name)
+            return _out(
+                a,
+                rec,
+                lambda: [
+                    print(f"{rec['name']}（ID：{rec['id']}）  模型：{rec['model']}（{rec['dim']} 维）  共 {rec['sample_count']} 条样本，累计 {rec['total_duration_sec']:.1f}s"),
+                    *[print(f"  {s['sample_id']}  {s['duration_sec']:5.1f}s  来源：{s['source']:<6}  "
+                            f"入库前相似度：{s['similarity_to_prior'] if s.get('similarity_to_prior') is not None else '初始'}  {s['created_at']}")
+                      for s in rec.get("samples", [])],
+                ],
+            )
+        if act == "add":
+            audio_p, segs = _split_audio_and_segments(a.rest, a.segment)
+            vfile = Path(a.from_vector).expanduser() if a.from_vector else None
+            r = speakers.add_speaker(a.name, audio_p, segments=segs or None, from_vector=vfile, speaker_label=a.speaker, model=a.model)
+            return _out(a, r, lambda: print(f"✓ 已创建说话人「{r['name']}」（ID：{r['id']}，样本 {r['added_sample_id']}，有效人声 {r['total_duration_sec']:.1f}s，未留存原始音频）"))
+        if act == "enroll":
+            audio_p, segs = _split_audio_and_segments(a.rest, a.segment)
+            vfile = Path(a.from_vector).expanduser() if a.from_vector else None
+            r = speakers.enroll_speaker(
+                a.name,
+                audio_p,
+                segments=segs or None,
+                from_vector=vfile,
+                speaker_label=a.speaker,
+                force=a.force,
+                min_similarity=a.min_similarity,
+                create=a.create,
+            )
+            sim_txt = f"，与原质心相似度 {r['similarity_to_prior']:.3f}" if "similarity_to_prior" in r else ""
+            return _out(a, r, lambda: print(f"✓ 已更新说话人「{r['name']}」声纹：现共 {r['sample_count']} 条样本（累计 {r['total_duration_sec']:.1f}s{sim_txt}）"))
+        if act == "rollback":
+            r = speakers.rollback_speaker(a.name, sample_id=a.sample_id)
+            return _out(a, r, lambda: print(f"✓ 已从「{r['name']}」回滚样本 {r['removed_sample_id']}，现剩 {r['sample_count']} 条样本（已重算质心）"))
+        if act == "rm":
+            r = speakers.remove_speaker(a.name)
+            return _out(a, r, lambda: print(f"✓ 已删除说话人「{r['name']}」"))
+    except speakers.SpeakerError as e:
+        if getattr(a, "json", False):
+            print(json.dumps({"ok": False, "error": e.to_dict()}, ensure_ascii=False, indent=1))
+            raise SystemExit(1)
+        raise SystemExit(f"✗ [{e.code}] {e}")
 
 
 def cmd_clones(a):
@@ -521,7 +620,7 @@ def main(argv=None):
     s.add_argument("--all", action="store_true", help="同时列出不可用的模型（未下载、未连接、未添加）")
     s.add_argument("--name", help="手动添加时的显示名称")
     s.add_argument("--delete-files", action="store_true", help="rm 本地模型时确认删除已下载的文件")
-    s.add_argument("--task", choices=["tts", "stt"], help="仅显示合成（tts）或识别（stt）模型；add 未登记的云端模型时用于指定类型")
+    s.add_argument("--task", choices=["tts", "stt", "sv"], help="仅显示合成（tts）、识别（stt）或声纹（sv）模型；add 未登记的云端模型时用于指定类型")
     s.set_defaults(fn=cmd_models)
     s = J(sub.add_parser("pull", help="下载模型（ModelScope，按 HuggingFace 哈希校验）"))
     s.add_argument("model", help="模型 ID，如 qwen3、qwen3-design")
@@ -574,6 +673,9 @@ def main(argv=None):
     s.add_argument("--hotwords", help="热词，以逗号分隔，仅在模型支持时传递")
     s.add_argument("--words", action="store_true", help="输出逐词时间戳（需模型支持）")
     s.add_argument("--diarize", action="store_true", help="区分说话人（需模型支持）")
+    s.add_argument("--identify", action="store_true", help="将识别出的说话人与本地声纹库（~/.vox/speakers/）匹配")
+    s.add_argument("--identify-threshold", type=float, default=None, metavar="FLOAT", help="说话人匹配最小余弦相似度阈值（默认 0.65，低置信不猜测）")
+    s.add_argument("--export-speaker-vectors", metavar="PATH", help="以 0600 权限落盘各说话人聚合后的 192 维候选声纹向量 JSON")
     s.add_argument("-f", "--format", choices=["txt", "srt", "vtt", "json"], help="输出格式；不填时按 -o 的扩展名判断，默认 txt")
     s.add_argument("-o", "--output", help="输出文件；多个输入时须指定目录")
     s.add_argument("--no-cache", action="store_true", help="跳过缓存重新识别")
@@ -585,6 +687,20 @@ def main(argv=None):
     s.add_argument("-f", "--format", choices=["txt", "srt", "vtt", "json"], help="show 的输出格式")
     s.add_argument("-n", "--limit", type=int, default=20)
     s.set_defaults(fn=cmd_transcripts)
+
+    s = J(sub.add_parser("speakers", help="本地说话人声纹（仅存不可逆向量）：list / show / add / enroll / rollback / rm"))
+    s.add_argument("action", nargs="?", choices=["list", "show", "add", "enroll", "rollback", "rm"], default="list")
+    s.add_argument("name", nargs="?", help="说话人名称或 ID")
+    s.add_argument("rest", nargs="*", help="音频文件路径（add / enroll），可后接 start:end 时间片段")
+    s.add_argument("--segment", action="append", metavar="START:END", help="截取音频起止秒数（如 1.5:8.0，可重复指定或以逗号分隔）")
+    s.add_argument("--from-vector", metavar="JSON", help="从预提取的特征向量 JSON 文件注册或增量入库")
+    s.add_argument("--speaker", metavar="LABEL", help="当向量文件包含多个说话人（如 S01、S02）时指定目标编号")
+    s.add_argument("--force", action="store_true", help="enroll 时跳过防污染相似度阈值拦截，强制合并")
+    s.add_argument("--min-similarity", type=float, default=0.45, metavar="FLOAT", help="enroll 防污染最小余弦相似度（默认 0.45）")
+    s.add_argument("--create", action="store_true", help="enroll 目标说话人不存在时自动新建")
+    s.add_argument("--sample-id", metavar="ID", help="rollback 时指定要移除的样本 ID；不填默认回滚最新一条")
+    s.add_argument("-m", "--model", help="指定本地声纹模型 ID（默认 local/campplus）")
+    s.set_defaults(fn=cmd_speakers)
 
     s = J(sub.add_parser("clones", help="克隆音色：list / add <录音> / edit <id> / rm <id>"))
     s.add_argument("action", nargs="?", choices=["list", "add", "edit", "rm"], default="list")
