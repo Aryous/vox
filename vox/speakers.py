@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -73,13 +74,41 @@ def _ensure_dir() -> Path:
     return DIR
 
 
-def _validate_name(name: str) -> str:
-    clean = (name or "").strip()
-    if not clean:
-        raise SpeakerError("invalid_name", "说话人名称不能为空")
-    if len(clean) > 64 or "/" in clean or "\\" in clean or clean in (".", "..") or any(ord(c) < 32 for c in clean):
-        raise SpeakerError("invalid_name", f"无效的说话人名称：{clean}")
+def _validate_lookup_key(raw: str, *, allow_prefix: bool = False) -> str:
+    if not isinstance(raw, str) or any(ord(c) < 32 or ord(c) == 127 for c in raw):
+        raise SpeakerError("invalid_name", "无效的说话人名称")
+    clean = raw.strip()
+    if allow_prefix and clean.startswith(PREFIX):
+        clean = clean[len(PREFIX):].strip()
+    if (
+        not clean
+        or len(clean) > 64
+        or "/" in raw
+        or "\\" in raw
+        or (os.sep and os.sep in raw)
+        or (os.altsep and os.altsep in raw)
+        or ":" in clean
+        or ".." in clean
+        or clean.startswith((".", "~"))
+    ):
+        raise SpeakerError("invalid_name", f"无效的说话人名称：{clean or raw}")
     return clean
+
+
+def _validate_name(name: str) -> str:
+    return _validate_lookup_key(name, allow_prefix=False)
+
+
+def _validate_threshold(value: Any, name: str) -> float:
+    if isinstance(value, bool):
+        raise SpeakerError("invalid_threshold", f"{name} 的取值范围须在 [0.0, 1.0] 之间")
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise SpeakerError("invalid_threshold", f"无效的阈值 {name}：{value}") from None
+    if not math.isfinite(v) or not (0.0 <= v <= 1.0):
+        raise SpeakerError("invalid_threshold", f"{name} 的取值范围须在 [0.0, 1.0] 之间")
+    return v
 
 
 def _slug(name: str) -> str:
@@ -363,7 +392,87 @@ def extract_from_audio(src: Path, segments: list[tuple[float, float]] | None = N
     }
 
 
-def _load_vector_payload(vector_file: Path, speaker_label: str | None = None) -> dict[str, Any]:
+def _resolve_sv_model_spec(raw_model: Any, requested_model: str | None = None) -> tuple[dict, int]:
+    mid = str(raw_model or requested_model or "local/campplus").strip()
+    m = catalog.find_model(mid)
+    if not m:
+        raise SpeakerError("unknown_model", f"未知声纹模型：{mid}")
+    if m["task"] != "sv":
+        raise SpeakerError("invalid_model_task", f"{m['id']} 不是声纹识别模型")
+    if requested_model:
+        req_m = catalog.find_model(requested_model)
+        if not req_m:
+            raise SpeakerError("unknown_model", f"未知声纹模型：{requested_model}")
+        if req_m["task"] != "sv":
+            raise SpeakerError("invalid_model_task", f"{req_m['id']} 不是声纹识别模型")
+        if req_m["id"] != m["id"]:
+            raise SpeakerError("model_mismatch", f"指定的模型 {req_m['id']} 与向量文件模型 {m['id']} 不一致")
+    expected_dim = int(m.get("dim") or 0)
+    if expected_dim <= 0:
+        raise SpeakerError("invalid_vector", f"模型 {m['id']} 未定义有效向量维度")
+    return m, expected_dim
+
+
+def _check_declared_dim(declared: Any, expected_dim: int) -> None:
+    if declared is None:
+        return
+    if isinstance(declared, bool) or not isinstance(declared, int):
+        raise SpeakerError("invalid_vector_file", f"无效的维度声明：{declared}")
+    if declared != expected_dim:
+        raise SpeakerError(
+            "dimension_mismatch",
+            f"声明的向量维度不匹配：期望 {expected_dim} 维，声明 {declared} 维",
+            expected_dim=expected_dim,
+            actual_dim=declared,
+        )
+
+
+def _parse_strict_vector(raw_vec: Any, expected_dim: int) -> np.ndarray:
+    if not isinstance(raw_vec, (list, tuple)):
+        raise SpeakerError("invalid_vector", "vector 字段须为浮点数数组")
+    if len(raw_vec) != expected_dim:
+        raise SpeakerError(
+            "dimension_mismatch",
+            f"向量维度不匹配：期望 {expected_dim} 维，实际 {len(raw_vec)} 维",
+            expected_dim=expected_dim,
+            actual_dim=len(raw_vec),
+        )
+    vals: list[float] = []
+    for x in raw_vec:
+        if not isinstance(x, (int, float)) or isinstance(x, bool) or not math.isfinite(float(x)):
+            raise SpeakerError("invalid_vector", "向量元素须全部为有限浮点数")
+        vals.append(float(x))
+    arr64 = np.asarray(vals, dtype=np.float64)
+    norm = float(np.linalg.norm(arr64))
+    if not math.isfinite(norm) or norm <= 1e-12:
+        raise SpeakerError("invalid_vector", "向量范数须大于零")
+    unit = (arr64 / norm).astype(np.float32)
+    if not np.all(np.isfinite(unit)) or float(np.linalg.norm(unit)) <= 1e-6:
+        raise SpeakerError("invalid_vector", "向量归一化结果无效")
+    return unit
+
+
+def _parse_positive_duration(raw_dur: Any, *, min_sec: float | None = None) -> float:
+    if isinstance(raw_dur, bool):
+        raise SpeakerError("invalid_vector_file", "无效的语音时长字段")
+    try:
+        dur = float(raw_dur)
+    except (TypeError, ValueError):
+        raise SpeakerError("invalid_vector_file", f"无效的语音时长字段：{raw_dur}") from None
+    if not math.isfinite(dur) or dur <= 0.0:
+        if min_sec is not None and math.isfinite(dur) and dur >= 0.0:
+            raise SpeakerError("insufficient_speech", f"候选向量有效语音时长过短（{dur:.2f}s）")
+        raise SpeakerError("invalid_vector_file", f"无效的语音时长：{raw_dur}")
+    if min_sec is not None and dur < min_sec:
+        raise SpeakerError("insufficient_speech", f"候选向量有效语音时长过短（{dur:.2f}s）")
+    return dur
+
+
+def _load_vector_payload(
+    vector_file: Path,
+    speaker_label: str | None = None,
+    requested_model: str | None = None,
+) -> dict[str, Any]:
     """读取 --export-speaker-vectors 导出的多说话人向量文件或单条向量 JSON。"""
     p = Path(vector_file)
     if not p.is_file():
@@ -395,20 +504,21 @@ def _load_vector_payload(vector_file: Path, speaker_label: str | None = None) ->
                                available_speakers=sorted(spks.keys()))
         if not isinstance(entry, dict) or "vector" not in entry:
             raise SpeakerError("invalid_vector_file", "说话人条目缺少 vector 字段")
-        model = entry.get("model") or data.get("model") or "local/campplus"
-        dur = float(entry.get("speech_sec") or entry.get("duration_sec") or 0.0)
-        dim = int(entry.get("dim") or data.get("dim") or len(entry["vector"]))
-        vec = _normalize_vec(entry["vector"], expected_dim=dim)
-        if dur < MIN_IDENTIFY_SEC:
-            raise SpeakerError("insufficient_speech", f"候选向量有效语音时长过短（{dur:.2f}s）")
-        return {"model": str(model), "dim": int(vec.size), "duration_sec": round(dur, 3), "vector": vec}
+        m, expected_dim = _resolve_sv_model_spec(entry.get("model") or data.get("model"), requested_model=requested_model)
+        _check_declared_dim(data.get("dim"), expected_dim)
+        _check_declared_dim(entry.get("dim"), expected_dim)
+        vec = _parse_strict_vector(entry["vector"], expected_dim)
+        raw_dur = entry["speech_sec"] if entry.get("speech_sec") is not None else entry.get("duration_sec", 0.0)
+        dur = _parse_positive_duration(raw_dur, min_sec=MIN_IDENTIFY_SEC)
+        return {"model": m["id"], "dim": expected_dim, "duration_sec": round(dur, 3), "vector": vec}
 
     if "vector" in data:
-        model = str(data.get("model") or "local/campplus")
-        dim = int(data.get("dim") or len(data["vector"]))
-        vec = _normalize_vec(data["vector"], expected_dim=dim)
-        dur = float(data.get("duration_sec") or data.get("speech_sec") or 1.0)
-        return {"model": model, "dim": int(vec.size), "duration_sec": round(max(dur, 0.1), 3), "vector": vec}
+        m, expected_dim = _resolve_sv_model_spec(data.get("model"), requested_model=requested_model)
+        _check_declared_dim(data.get("dim"), expected_dim)
+        vec = _parse_strict_vector(data["vector"], expected_dim)
+        raw_dur = data["duration_sec"] if data.get("duration_sec") is not None else data.get("speech_sec", 1.0)
+        dur = _parse_positive_duration(raw_dur)
+        return {"model": m["id"], "dim": expected_dim, "duration_sec": round(max(dur, 0.1), 3), "vector": vec}
 
     raise SpeakerError("invalid_vector_file", "特征向量文件缺少 vector 或 speakers 字段")
 
@@ -432,20 +542,16 @@ def _all_profiles() -> list[dict[str, Any]]:
 
 
 def _find_profile(name_or_id: str) -> tuple[Path, dict[str, Any]] | None:
-    target = (name_or_id or "").strip()
-    if target.startswith(PREFIX):
-        target = target[len(PREFIX):].strip()
-    if not target:
-        return None
-    slug_cand = re.sub(r"[^\w\u4e00-\u9fff-]+", "-", target).strip("-").lower()[:48]
-    direct = DIR / f"{slug_cand}.json" if slug_cand else None
-    if direct and direct.is_file():
-        try:
-            rec = json.loads(direct.read_text(encoding="utf-8"))
-            if isinstance(rec, dict) and (rec.get("name") == target or rec.get("id") == target or rec.get("id") == slug_cand):
-                return direct, rec
-        except Exception:
-            pass
+    target = _validate_lookup_key(name_or_id, allow_prefix=True)
+    if re.fullmatch(r"[\w\u4e00-\u9fff-]{1,64}", target):
+        direct = DIR / f"{target.lower()}.json"
+        if direct.is_file():
+            try:
+                rec = json.loads(direct.read_text(encoding="utf-8"))
+                if isinstance(rec, dict) and (rec.get("name") == target or rec.get("id") == target):
+                    return direct, rec
+            except Exception:
+                pass
     for f in sorted(DIR.glob("*.json")) if DIR.exists() else []:
         if f.name.startswith("."):
             continue
@@ -476,12 +582,18 @@ def list_speakers() -> list[dict[str, Any]]:
         return [_summary(r) for r in _all_profiles()]
 
 
-def show_speaker(name_or_id: str) -> dict[str, Any]:
+def show_speaker(name_or_id: str, *, include_vectors: bool = True) -> dict[str, Any]:
     with _LOCK:
         found = _find_profile(name_or_id)
         if not found:
             raise SpeakerError("speaker_not_found", f"说话人「{name_or_id}」不存在。查看已注册说话人：vox speakers list")
-        return found[1]
+        rec = found[1]
+        if include_vectors:
+            return rec
+        return {
+            **_summary(rec),
+            "samples": [{k: v for k, v in s.items() if k != "vector"} for s in (rec.get("samples") or []) if isinstance(s, dict)],
+        }
 
 
 def _make_sample(vec: np.ndarray, duration_sec: float, source: str, sim_to_prior: float | None = None) -> dict[str, Any]:
@@ -512,7 +624,7 @@ def add_speaker(
         raise SpeakerError("invalid_arguments", "请提供音频文件路径或 --from-vector 向量文件（二选一）")
 
     if from_vector is not None:
-        extracted = _load_vector_payload(Path(from_vector), speaker_label=speaker_label)
+        extracted = _load_vector_payload(Path(from_vector), speaker_label=speaker_label, requested_model=model)
         source = "vector"
     else:
         parsed_segs = parse_segments(segments) if (segments and isinstance(segments[0], str)) else segments  # type: ignore[arg-type]
@@ -563,6 +675,8 @@ def enroll_speaker(
     create: bool = False,
 ) -> dict[str, Any]:
     """向已有说话人增量融合新样本向量，默认开启防污染余弦阈值拦截（低于 0.45 拒绝合并）。"""
+    min_sim = _validate_threshold(min_similarity, "min_similarity")
+    _validate_lookup_key(name_or_id, allow_prefix=True)
     if bool(audio_path) == bool(from_vector):
         raise SpeakerError("invalid_arguments", "请提供音频文件路径或 --from-vector 向量文件（二选一）")
 
@@ -605,13 +719,13 @@ def enroll_speaker(
         new_vec: np.ndarray = _normalize_vec(extracted["vector"], expected_dim=int(rec["dim"]))
         sim = float(np.clip(np.dot(prior_centroid, new_vec), -1.0, 1.0))
 
-        if sim < min_similarity and not force:
+        if sim < min_sim and not force:
             raise SpeakerError(
                 "low_similarity_rejected",
-                f"新样本与「{rec['name']}」现有声纹相似度过低（{sim:.3f} < {min_similarity:.2f}），已拒绝合并以防脏样本污染；确认无误请添加 --force",
+                f"新样本与「{rec['name']}」现有声纹相似度过低（{sim:.3f} < {min_sim:.2f}），已拒绝合并以防脏样本污染；确认无误请添加 --force",
                 speaker=rec["name"],
                 similarity=round(sim, 4),
-                threshold=round(min_similarity, 4),
+                threshold=round(min_sim, 4),
             )
 
         sample = _make_sample(new_vec, extracted["duration_sec"], source=source, sim_to_prior=sim)
@@ -631,7 +745,7 @@ def enroll_speaker(
             **_summary(rec),
             "enrolled_sample_id": sample["sample_id"],
             "similarity_to_prior": round(sim, 4),
-            "forced": bool(force and sim < min_similarity),
+            "forced": bool(force and sim < min_sim),
         }
 
 
@@ -740,8 +854,7 @@ def identify_audio(
     is_wav16k: bool = False,
 ) -> dict[str, dict[str, Any]]:
     """对转写分段中的每个说话人提取聚合向量并与 ~/.vox/speakers/ 比对；可选以 0600 落盘候选向量 JSON。"""
-    if not 0.0 < float(threshold) <= 1.0:
-        raise SpeakerError("invalid_threshold", "identify_threshold 的取值范围须在 (0, 1] 之间")
+    thr = _validate_threshold(threshold, "identify_threshold")
 
     m = _sv_model(model)
     eng = engines.get(m)
@@ -790,16 +903,17 @@ def identify_audio(
             }
             continue
 
-        scored = []
-        for prof, cvec in gallery:
-            sc = float(np.clip(np.dot(vec, cvec), -1.0, 1.0))
-            scored.append({"id": prof["id"], "name": prof["name"], "score": round(sc, 4)})
-        scored.sort(key=lambda x: x["score"], reverse=True)
-        top_cands = scored[:top_k]
+        raw_scored = [
+            (float(np.clip(np.dot(vec, cvec), -1.0, 1.0)), prof)
+            for prof, cvec in gallery
+        ]
+        raw_scored.sort(key=lambda x: x[0], reverse=True)
+        is_tie = len(raw_scored) >= 2 and abs(raw_scored[0][0] - raw_scored[1][0]) < 1e-6
+        top_cands = [{"id": p["id"], "name": p["name"], "score": round(sc, 4)} for sc, p in raw_scored[:top_k]]
         best = top_cands[0] if top_cands else None
 
         low_cons = consistency is not None and consistency < LOW_CONSISTENCY_FLOOR
-        matched = bool(best and best["score"] >= threshold and not low_cons)
+        matched = bool(raw_scored and raw_scored[0][0] >= thr and not low_cons and not is_tie)
 
         info: dict[str, Any] = {
             "matched": matched,
@@ -829,7 +943,7 @@ def identify_audio(
             "model": m["id"],
             "dim": dim,
             "audio_duration_sec": round(audio_dur, 3),
-            "identify_threshold": round(float(threshold), 4),
+            "identify_threshold": round(thr, 4),
             "speakers": exported_speakers,
         }
         _write_json_0600(Path(export_path).expanduser(), export_doc)

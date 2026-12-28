@@ -131,12 +131,11 @@ def _speaker_opts(request: dict) -> tuple[bool, float, Path | None]:
     from . import speakers
 
     raw_thr = request.get("identify_threshold")
-    try:
-        thr = float(raw_thr) if raw_thr not in (None, "") else speakers.DEFAULT_IDENTIFY_THRESHOLD
-    except (TypeError, ValueError):
-        raise VoxError(f"无效的说话人匹配阈值：{raw_thr}") from None
-    if not 0.0 < thr <= 1.0:
-        raise VoxError("identify_threshold 的取值范围须在 (0, 1] 之间")
+    thr = (
+        speakers._validate_threshold(raw_thr, "identify_threshold")
+        if raw_thr not in (None, "")
+        else speakers.DEFAULT_IDENTIFY_THRESHOLD
+    )
     speakers._sv_model()   # 转写开始前先校验本地声纹模型已就绪，避免长音频转写完才报错
     return want_id, thr, exp_path
 

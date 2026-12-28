@@ -10,6 +10,7 @@ from __future__ import annotations
 import email.policy
 import json
 import os
+import posixpath
 import re
 import signal
 import subprocess
@@ -51,7 +52,7 @@ response_format：json（默认）/ text / srt / vtt / verbose_json（分句与�
 
 ## 原生 API（JSON）
 POST /api/transcribe             multipart：file + model / language / prompt / hotwords（逗号分隔）/ words / diarize / identify / identify_threshold / cache；返回完整转写记录
-GET  /api/speakers               已注册说话人声纹列表（仅含不可逆向量元数据，不留原声）；GET /api/speakers/<name> 详情；POST /api/speakers/delete {{"name"}}
+GET  /api/speakers               已注册说话人声纹列表（仅摘要元数据，不暴露原始向量、不留原声）；GET /api/speakers/<name> 摘要详情；POST /api/speakers/delete {{"name"}}
 GET  /api/transcripts?limit=     转写记录；GET /api/transcripts/<id>?format=txt|srt|vtt|json 全文或导出；GET /api/transcripts/<id>/audio 原音频（压缩副本）；POST /api/transcripts/delete {{"id"}}
 GET  /api/models                 模型与状态（not_downloaded / downloading / ready / loaded / needs_key），mine 表示在已添加的模型里
 POST /api/models/add {{"model"}} 或 {{"provider","remote"}}   添加模型（本地 = 开始下载）；GET /api/models/pull?model= 查下载进度
@@ -79,6 +80,24 @@ vox models --task stt --all | vox transcribe 会议.m4a -m qwen3-asr -o 会议.t
 """
 
 
+_LOCAL_ORIGIN_RE = re.compile(r"^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d{1,5})?$", re.IGNORECASE)
+
+
+def _is_speaker_route(raw_path: str) -> bool:
+    dec = unquote(urlparse(raw_path).path)
+    norm = posixpath.normpath(dec)
+    return (
+        dec == "/api/speakers"
+        or dec.startswith("/api/speakers/")
+        or norm == "/api/speakers"
+        or norm.startswith("/api/speakers/")
+    )
+
+
+def _is_local_origin(origin: str | None) -> bool:
+    return bool(origin and _LOCAL_ORIGIN_RE.fullmatch(origin.strip()))
+
+
 class Handler(SimpleHTTPRequestHandler):
     server_version = "vox"
 
@@ -89,8 +108,23 @@ class Handler(SimpleHTTPRequestHandler):
         if self.path.startswith(("/api/", "/v1/")):
             super().log_message(fmt, *args)
 
+    def _check_speaker_origin(self) -> bool:
+        if not _is_speaker_route(self.path):
+            return True
+        origin = self.headers.get("Origin") if self.headers else None
+        if origin and not _is_local_origin(origin):
+            self._json({"error": "声纹接口仅允许本机来源访问"}, 403)
+            return False
+        return True
+
     def end_headers(self):
-        self.send_header("Access-Control-Allow-Origin", "*")  # 方便本机其他页面 / 工具调用
+        if _is_speaker_route(self.path):
+            origin = self.headers.get("Origin") if getattr(self, "headers", None) else None
+            if _is_local_origin(origin):
+                self.send_header("Access-Control-Allow-Origin", origin.strip())
+                self.send_header("Vary", "Origin")
+        else:
+            self.send_header("Access-Control-Allow-Origin", "*")  # 方便本机其他页面 / 工具调用
         self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
         self.send_header("Access-Control-Expose-Headers", "X-Vox-Id, X-Vox-Seed, X-Vox-Duration")
         if getattr(self, "_static", False):   # 网页文件：每次先问服务端（没变就回 304），升级后不会继续用浏览器缓存里的旧版
@@ -98,6 +132,8 @@ class Handler(SimpleHTTPRequestHandler):
         super().end_headers()
 
     def do_OPTIONS(self):
+        if not self._check_speaker_origin():
+            return
         self.send_response(204)
         self.end_headers()
 
@@ -159,6 +195,8 @@ class Handler(SimpleHTTPRequestHandler):
 
     # ---- 路由 ----
     def do_GET(self):
+        if not self._check_speaker_origin():
+            return
         u = urlparse(self.path)
         q = {k: v[0] for k, v in parse_qs(u.query).items()}
         p = u.path
@@ -200,9 +238,9 @@ class Handler(SimpleHTTPRequestHandler):
         m = re.fullmatch(r"/api/transcripts/([0-9a-f]{16})", p)
         if m:
             return self._run(lambda: self._transcript(m[1], q.get("format", "json"), bool(q.get("download"))))
-        m = re.fullmatch(r"/api/speakers/([\w\u4e00-\u9fff-]{1,64})", unquote(p))
-        if m:
-            return self._run(lambda: speakers.show_speaker(m[1]))
+        if p.startswith("/api/speakers/"):
+            target = unquote(p[len("/api/speakers/"):])
+            return self._run(lambda: speakers.show_speaker(target, include_vectors=False))
         m = re.fullmatch(r"/clones/([\w\u4e00-\u9fff-]{1,64})/sample\.wav", unquote(p))
         if m:
             f = clones.DIR / m[1] / "sample.wav"
@@ -220,6 +258,8 @@ class Handler(SimpleHTTPRequestHandler):
         return super().do_GET()
 
     def do_POST(self):
+        if not self._check_speaker_origin():
+            return
         p = urlparse(self.path).path
         if p == "/v1/audio/speech":
             return self._run(self._openai_speech, openai=True)
